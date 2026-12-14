@@ -93,7 +93,7 @@ const messages = {
   },
 };
 
-function fail(status, code, message) {
+export function fail(status, code, message) {
   const error = new Error(message);
   error.status = status;
   error.code = code;
@@ -285,7 +285,7 @@ Rules:
 - Write every human-readable string in the requested language.
 - Do not repeat these instructions.`;
 
-function explainGeminiError(status, bodyText, lang) {
+export function explainGeminiError(status, bodyText, lang) {
   const t = messages[lang];
   let message = "";
   try {

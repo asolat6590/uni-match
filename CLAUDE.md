@@ -21,6 +21,7 @@ npm run build                       # сборка в dist/
 npm start                           # прод-сервер из dist/, порт PORT или 4173
 node --test server/saas.test.mjs    # API, авторизация, Free/Premium, изоляция данных
 node server/gemini.test.mjs         # нормализация ответов Gemini и catalogFit
+node --test server/agent.test.mjs   # AI-советник: цикл инструментов, Gemini подменён, .data не трогает
 ```
 
 Скрипта `npm test` нет. Запускай тестовые файлы по одному: `node --test server/` целиком зависает.
@@ -35,6 +36,7 @@ server/
   auth.js            сессии (подписанная cookie), sendJson, readJsonBody, requireUser, requirePremium
   db.js              JSON-хранилище: loadDb/saveDb, listForUser/insertForUser/updateForUser/removeForUser
   gemini.js          AI-подбор, сравнение, чек-листы, эссе-коуч (схемы ответов, нормализация)
+  agent.js           AI-советник: агент на Gemini function calling, инструменты над каталогом и кабинетом
   matcher.js         детерминированный скоринг по проверенным данным
   verifiedData.js    проверенный каталог университетов и стипендий с официальными ссылками
   workspace.js       все эндпоинты кабинета /api/workspace/*, дедлайны, уведомления, стоимость
