@@ -93,7 +93,7 @@ function scrollToId(id) {
 }
 
 export default function App() {
-  const [lang, setLang] = useState("ru");
+  const [lang, setLang] = useState(() => (localStorage.getItem("unimatch_lang") === "en" ? "en" : "ru"));
   const [menuOpen, setMenuOpen] = useState(false);
   const [selected, setSelected] = useState(null);
   const [form, setForm] = useState(emptyForm);
@@ -116,6 +116,11 @@ export default function App() {
   const [checkoutError, setCheckoutError] = useState("");
   const isPro = Boolean(user?.isPremium);
   const text = copy[lang];
+
+  useEffect(() => {
+    localStorage.setItem("unimatch_lang", lang);
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   useEffect(() => {
     apiFetch("/api/billing/status")

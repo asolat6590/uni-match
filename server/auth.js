@@ -14,6 +14,20 @@ export function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
+export function requestLang(req, body = {}) {
+  if (body.lang === "en" || body.lang === "ru") return body.lang;
+  const url = new URL(req.url || "/", "http://localhost");
+  const fromQuery = url.searchParams.get("lang");
+  if (fromQuery === "en" || fromQuery === "ru") return fromQuery;
+  return req.headers?.["x-unimatch-lang"] === "en" ? "en" : "ru";
+}
+
+function bodyErrorMessage(err, lang) {
+  if (err.status === 413) return lang === "en" ? "Request is too large." : "Слишком большой запрос.";
+  if (err.status === 400) return lang === "en" ? "Invalid request data." : "Некорректные данные запроса.";
+  return lang === "en" ? "Something went wrong. Please try again." : "Что-то пошло не так. Попробуй ещё раз.";
+}
+
 export function readJsonBody(req, limit = 160_000) {
   if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) return Promise.resolve(req.body);
   return new Promise((resolve, reject) => {
@@ -157,10 +171,14 @@ export function getSessionUser(req, env) {
   });
 }
 
+function premiumRequiredMessage(lang) {
+  return lang === "en" ? "Active UniMatch Pro subscription required." : "Нужна активная подписка UniMatch Pro.";
+}
+
 export function requireUser(req, res, env) {
   const user = getSessionUser(req, env);
   if (!user) {
-    sendJson(res, 403, { error: "premium_required", message: "Active UniMatch Pro subscription required." });
+    sendJson(res, 403, { error: "premium_required", message: premiumRequiredMessage(requestLang(req)) });
     return null;
   }
   return user;
@@ -170,7 +188,7 @@ export function requirePremium(req, res, env) {
   const user = requireUser(req, res, env);
   if (!user) return null;
   if (!["active", "trialing"].includes(user.subscriptionStatus)) {
-    sendJson(res, 403, { error: "premium_required", message: "Active UniMatch Pro subscription required." });
+    sendJson(res, 403, { error: "premium_required", message: premiumRequiredMessage(requestLang(req)) });
     return null;
   }
   return user;
@@ -178,6 +196,7 @@ export function requirePremium(req, res, env) {
 
 export async function handleAuth(req, res, env, subPath) {
   const secret = getSecret(env);
+  let lang = requestLang(req);
 
   if (subPath === "/me" && req.method === "GET") {
     const user = getSessionUser(req, env);
@@ -194,14 +213,15 @@ export async function handleAuth(req, res, env, subPath) {
   if (subPath === "/register" && req.method === "POST") {
     try {
       const body = await readJsonBody(req);
+      lang = requestLang(req, body);
       const name = String(body.name || "").trim();
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
 
-      if (name.length < 2) return sendJson(res, 400, { error: "invalid", message: "Name must be at least 2 characters." });
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return sendJson(res, 400, { error: "invalid", message: "Enter a valid email." });
-      if (password.length < 6) return sendJson(res, 400, { error: "invalid", message: "Password must be at least 6 characters." });
-      if (findUserByEmail(email)) return sendJson(res, 409, { error: "exists", message: "An account with this email already exists." });
+      if (name.length < 2) return sendJson(res, 400, { error: "invalid", message: lang === "en" ? "Name must be at least 2 characters." : "Имя должно быть не короче 2 символов." });
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return sendJson(res, 400, { error: "invalid", message: lang === "en" ? "Enter a valid email." : "Введи корректный email." });
+      if (password.length < 6) return sendJson(res, 400, { error: "invalid", message: lang === "en" ? "Password must be at least 6 characters." : "Пароль должен быть не короче 6 символов." });
+      if (findUserByEmail(email)) return sendJson(res, 409, { error: "exists", message: lang === "en" ? "An account with this email already exists." : "Аккаунт с таким email уже существует." });
 
       const user = createUser({
         id: newId("usr"),
@@ -221,7 +241,7 @@ export async function handleAuth(req, res, env, subPath) {
       setSessionCookie(res, token);
       sendJson(res, 201, { user: publicUser(user) });
     } catch (err) {
-      sendJson(res, err.status || 400, { error: "register_failed", message: err.message });
+      sendJson(res, err.status || 400, { error: "register_failed", message: bodyErrorMessage(err, lang) });
     }
     return;
   }
@@ -229,17 +249,18 @@ export async function handleAuth(req, res, env, subPath) {
   if (subPath === "/login" && req.method === "POST") {
     try {
       const body = await readJsonBody(req);
+      lang = requestLang(req, body);
       const email = String(body.email || "").trim().toLowerCase();
       const password = String(body.password || "");
       const user = findUserByEmail(email);
       if (!user || !verifyPassword(password, user.passwordHash)) {
-        return sendJson(res, 401, { error: "invalid_credentials", message: "Invalid email or password." });
+        return sendJson(res, 401, { error: "invalid_credentials", message: lang === "en" ? "Invalid email or password." : "Неверный email или пароль." });
       }
       const token = signToken({ uid: user.id, exp: Date.now() + SESSION_TTL_MS }, secret);
       setSessionCookie(res, token);
       sendJson(res, 200, { user: publicUser(user) });
     } catch (err) {
-      sendJson(res, err.status || 400, { error: "login_failed", message: err.message });
+      sendJson(res, err.status || 400, { error: "login_failed", message: bodyErrorMessage(err, lang) });
     }
     return;
   }
@@ -249,6 +270,7 @@ export async function handleAuth(req, res, env, subPath) {
     if (!user) return;
     try {
       const body = await readJsonBody(req);
+      lang = requestLang(req, body);
       const nextProfile = { ...(user.profile || {}), ...(body.profile || {}) };
       const updated = updateUser(user.id, {
         name: body.name ? String(body.name).trim() : user.name,
@@ -256,10 +278,10 @@ export async function handleAuth(req, res, env, subPath) {
       });
       sendJson(res, 200, { user: publicUser(updated) });
     } catch (err) {
-      sendJson(res, err.status || 400, { error: "profile_failed", message: err.message });
+      sendJson(res, err.status || 400, { error: "profile_failed", message: bodyErrorMessage(err, lang) });
     }
     return;
   }
 
-  sendJson(res, 404, { error: "not_found", message: "Auth endpoint not found." });
+  sendJson(res, 404, { error: "not_found", message: lang === "en" ? "Auth endpoint not found." : "Такого адреса авторизации нет." });
 }
