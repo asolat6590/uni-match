@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import http from "node:http";
-import { resetDbForTests, updateUser } from "./db.js";
+import { findUserById, resetDbForTests, updateUser } from "./db.js";
 import { routeApi } from "./router.js";
 import { classifyDeadline, computeCostSummary, syncDeadlineNotifications } from "./workspace.js";
 import { matchVerifiedScholarships, matchVerifiedUniversities } from "./matcher.js";
@@ -21,6 +22,25 @@ async function req(path, { method = "GET", body, cookie } = {}) {
   const setCookie = res.headers.get("set-cookie");
   const json = await res.json().catch(() => ({}));
   return { status: res.status, json, cookie: setCookie ? setCookie.split(";")[0] : cookie };
+}
+
+async function startServer(env) {
+  const instance = http.createServer((request, response) => {
+    routeApi(request, response, env).catch((err) => {
+      response.statusCode = 500;
+      response.end(JSON.stringify({ error: err.message }));
+    });
+  });
+  await new Promise((resolve) => instance.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${instance.address().port}`,
+    close: () => new Promise((resolve) => instance.close(resolve)),
+  };
+}
+
+function signStripe(payload, secret, timestamp) {
+  const sig = crypto.createHmac("sha256", secret).update(`${timestamp}.${payload}`).digest("hex");
+  return `t=${timestamp},v1=${sig}`;
 }
 
 describe("UniMatch Premium SaaS", () => {
@@ -99,6 +119,80 @@ describe("UniMatch Premium SaaS", () => {
     const appsB = await req("/api/workspace/applications", { cookie: regB.cookie });
     assert.equal(appsB.status, 200);
     assert.equal(appsB.json.items.length, 0);
+  });
+
+  it("accepts only signed, fresh, paid Stripe webhooks", async () => {
+    const reg = await req("/api/auth/register", {
+      method: "POST",
+      body: { name: "Carol", email: "carol@example.com", password: "password123" },
+    });
+    const userId = reg.json.user.id;
+    const paidEvent = JSON.stringify({
+      type: "checkout.session.completed",
+      data: { object: { client_reference_id: userId, payment_status: "paid", customer: "cus_1", subscription: "sub_1" } },
+    });
+
+    // Without STRIPE_WEBHOOK_SECRET every event is rejected
+    const unconfigured = await fetch(`${baseUrl}/api/stripe-webhook`, { method: "POST", body: paidEvent });
+    assert.equal(unconfigured.status, 503);
+    assert.equal(findUserById(userId).subscriptionStatus, "none");
+
+    const secret = "whsec_test";
+    const hook = await startServer({ AUTH_SECRET: "test-secret", STRIPE_WEBHOOK_SECRET: secret });
+    try {
+      const send = (body, signature) =>
+        fetch(`${hook.url}/api/stripe-webhook`, {
+          method: "POST",
+          headers: signature ? { "stripe-signature": signature } : {},
+          body,
+        });
+      const now = Math.floor(Date.now() / 1000);
+
+      assert.equal((await send(paidEvent)).status, 400);
+      assert.equal((await send(paidEvent, signStripe(paidEvent, "whsec_wrong", now))).status, 400);
+      assert.equal((await send(paidEvent, signStripe(paidEvent, secret, now - 3600))).status, 400);
+      assert.equal(findUserById(userId).subscriptionStatus, "none");
+
+      const unpaidEvent = paidEvent.replace('"paid"', '"unpaid"');
+      assert.equal((await send(unpaidEvent, signStripe(unpaidEvent, secret, now))).status, 200);
+      assert.equal(findUserById(userId).subscriptionStatus, "none");
+
+      assert.equal((await send(paidEvent, signStripe(paidEvent, secret, now))).status, 200);
+      assert.equal(findUserById(userId).subscriptionStatus, "active");
+    } finally {
+      await hook.close();
+    }
+  });
+
+  it("rejects cookies signed with the public dev secret in production and marks cookies Secure", async () => {
+    const forged = (secret) => {
+      const body = Buffer.from(JSON.stringify({ uid: "usr_forged", pro: true, exp: Date.now() + 60_000 })).toString("base64url");
+      const sig = crypto.createHmac("sha256", secret).update(body).digest("base64url");
+      return `unimatch_session=${body}.${sig}`;
+    };
+
+    const prod = await startServer({ VERCEL: "1" });
+    try {
+      const me = await fetch(`${prod.url}/api/auth/me`, { headers: { Cookie: forged("unimatch-local-dev-secret-change-in-prod") } });
+      assert.equal((await me.json()).user, null);
+      const dash = await fetch(`${prod.url}/api/workspace/dashboard`, { headers: { Cookie: forged("unimatch-local-dev-secret-change-in-prod") } });
+      assert.equal(dash.status, 403);
+    } finally {
+      await prod.close();
+    }
+
+    const secure = await startServer({ VERCEL: "1", AUTH_SECRET: "prod-secret" });
+    try {
+      const reg = await fetch(`${secure.url}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Dan", email: "dan@example.com", password: "password123" }),
+      });
+      assert.equal(reg.status, 201);
+      assert.match(reg.headers.get("set-cookie"), /; Secure/);
+    } finally {
+      await secure.close();
+    }
   });
 
   it("computes verified university & scholarship matches with official sources", () => {

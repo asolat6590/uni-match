@@ -4,8 +4,16 @@ import { createUser, findUserByEmail, findUserById, newId, updateUser } from "./
 const COOKIE_NAME = "unimatch_session";
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
 
+const DEV_SECRET = "unimatch-local-dev-secret-change-in-prod";
+
+export function isProduction(env) {
+  return Boolean(env?.VERCEL) || env?.NODE_ENV === "production";
+}
+
+// The public dev secret is only allowed locally: in production a forged cookie
+// signed with it would grant Pro access.
 function getSecret(env) {
-  return env?.AUTH_SECRET || env?.STRIPE_SECRET_KEY || "unimatch-local-dev-secret-change-in-prod";
+  return env?.AUTH_SECRET || env?.STRIPE_SECRET_KEY || (isProduction(env) ? null : DEV_SECRET);
 }
 
 export function sendJson(res, status, payload) {
@@ -70,6 +78,9 @@ function verifyPassword(password, stored) {
 }
 
 function signToken(payload, secret) {
+  if (!secret) {
+    throw Object.assign(new Error("AUTH_SECRET is not configured"), { status: 500, code: "auth_not_configured" });
+  }
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const sig = crypto.createHmac("sha256", secret).update(body).digest("base64url");
   return `${body}.${sig}`;
@@ -77,7 +88,7 @@ function signToken(payload, secret) {
 
 function verifyToken(token, secret) {
   const [body, sig] = String(token || "").split(".");
-  if (!body || !sig) return null;
+  if (!secret || !body || !sig) return null;
   const expected = crypto.createHmac("sha256", secret).update(body).digest("base64url");
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
@@ -99,21 +110,27 @@ function parseCookies(req) {
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) map[key] = decodeURIComponent(val);
+    if (!key) continue;
+    try {
+      map[key] = decodeURIComponent(val);
+    } catch {
+      map[key] = val;
+    }
   }
   return map;
 }
 
-function setSessionCookie(res, token) {
-  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
-  res.setHeader(
-    "Set-Cookie",
-    `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`,
-  );
+function cookieAttributes(env, maxAge) {
+  return `Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${isProduction(env) ? "; Secure" : ""}`;
 }
 
-function clearSessionCookie(res) {
-  res.setHeader("Set-Cookie", `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+function setSessionCookie(res, env, token) {
+  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
+  res.setHeader("Set-Cookie", `${COOKIE_NAME}=${encodeURIComponent(token)}; ${cookieAttributes(env, maxAge)}`);
+}
+
+function clearSessionCookie(res, env) {
+  res.setHeader("Set-Cookie", `${COOKIE_NAME}=; ${cookieAttributes(env, 0)}`);
 }
 
 export function issueSessionForUser(res, env, user) {
@@ -129,7 +146,7 @@ export function issueSessionForUser(res, env, user) {
     },
     getSecret(env),
   );
-  setSessionCookie(res, token);
+  setSessionCookie(res, env, token);
 }
 
 export function publicUser(user) {
@@ -205,7 +222,7 @@ export async function handleAuth(req, res, env, subPath) {
   }
 
   if (subPath === "/logout" && req.method === "POST") {
-    clearSessionCookie(res);
+    clearSessionCookie(res, env);
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -238,7 +255,7 @@ export async function handleAuth(req, res, env, subPath) {
       });
 
       const token = signToken({ uid: user.id, exp: Date.now() + SESSION_TTL_MS }, secret);
-      setSessionCookie(res, token);
+      setSessionCookie(res, env, token);
       sendJson(res, 201, { user: publicUser(user) });
     } catch (err) {
       sendJson(res, err.status || 400, { error: "register_failed", message: bodyErrorMessage(err, lang) });
@@ -257,7 +274,7 @@ export async function handleAuth(req, res, env, subPath) {
         return sendJson(res, 401, { error: "invalid_credentials", message: lang === "en" ? "Invalid email or password." : "Неверный email или пароль." });
       }
       const token = signToken({ uid: user.id, exp: Date.now() + SESSION_TTL_MS }, secret);
-      setSessionCookie(res, token);
+      setSessionCookie(res, env, token);
       sendJson(res, 200, { user: publicUser(user) });
     } catch (err) {
       sendJson(res, err.status || 400, { error: "login_failed", message: bodyErrorMessage(err, lang) });
