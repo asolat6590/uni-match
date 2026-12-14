@@ -199,7 +199,13 @@ export async function handleBillingStatus(req, res, env) {
     sendJson(res, 200, { user: null });
     return;
   }
+  const previousStatus = user.subscriptionStatus;
   const synced = await refreshSubscriptionForUser(user, env);
+  // The cookie carries the Pro flag across serverless instances, so refresh it
+  // when Stripe reports a change (e.g. a cancelled subscription).
+  if (synced.subscriptionStatus !== previousStatus) {
+    issueSessionForUser(res, env, synced);
+  }
   sendJson(res, 200, { user: publicUser(synced) });
 }
 
@@ -212,17 +218,31 @@ function readRawBody(req) {
   });
 }
 
-function verifyStripeSignature(rawBody, sigHeader, secret) {
-  const parts = Object.fromEntries(
-    String(sigHeader || "")
-      .split(",")
-      .map((kv) => kv.split("=")),
+// Stripe's recommended tolerance for webhook timestamps (replay protection).
+export const WEBHOOK_TOLERANCE_SECONDS = 300;
+
+export function verifyStripeSignature(rawBody, sigHeader, secret, nowSeconds = Math.floor(Date.now() / 1000)) {
+  let timestamp = null;
+  const signatures = [];
+  for (const item of String(sigHeader || "").split(",")) {
+    const idx = item.indexOf("=");
+    if (idx === -1) continue;
+    const key = item.slice(0, idx).trim();
+    const value = item.slice(idx + 1).trim();
+    if (key === "t") timestamp = Number(value);
+    if (key === "v1" && value) signatures.push(value);
+  }
+  if (!Number.isFinite(timestamp) || signatures.length === 0) return false;
+  if (Math.abs(nowSeconds - timestamp) > WEBHOOK_TOLERANCE_SECONDS) return false;
+
+  const expected = Buffer.from(
+    crypto.createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex"),
   );
-  if (!parts.t || !parts.v1) return false;
-  const expected = crypto.createHmac("sha256", secret).update(`${parts.t}.${rawBody}`).digest("hex");
-  const a = Buffer.from(parts.v1);
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  // Stripe may send several v1 signatures while a secret is being rotated.
+  return signatures.some((sig) => {
+    const actual = Buffer.from(sig);
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  });
 }
 
 export async function handleStripeWebhook(req, res, env) {
@@ -230,14 +250,16 @@ export async function handleStripeWebhook(req, res, env) {
     sendJson(res, 405, { error: "method", message: "POST only" });
     return;
   }
+  if (!env.STRIPE_WEBHOOK_SECRET) {
+    console.error("Stripe webhook rejected: STRIPE_WEBHOOK_SECRET is not set");
+    sendJson(res, 503, { error: "webhook_not_configured", message: "Webhook signing secret is not configured" });
+    return;
+  }
   try {
     const rawBody = await readRawBody(req);
-    if (env.STRIPE_WEBHOOK_SECRET) {
-      const ok = verifyStripeSignature(rawBody, req.headers["stripe-signature"], env.STRIPE_WEBHOOK_SECRET);
-      if (!ok) {
-        sendJson(res, 400, { error: "invalid_signature", message: "Webhook signature mismatch" });
-        return;
-      }
+    if (!verifyStripeSignature(rawBody, req.headers["stripe-signature"], env.STRIPE_WEBHOOK_SECRET)) {
+      sendJson(res, 400, { error: "invalid_signature", message: "Webhook signature mismatch" });
+      return;
     }
 
     const event = JSON.parse(rawBody || "{}");
@@ -245,7 +267,8 @@ export async function handleStripeWebhook(req, res, env) {
 
     if (event.type === "checkout.session.completed") {
       const userId = obj.client_reference_id || obj.metadata?.userId;
-      if (userId && findUserById(userId)) {
+      const paid = obj.payment_status === "paid" || obj.payment_status === "no_payment_required";
+      if (paid && userId && findUserById(userId)) {
         updateUser(userId, {
           stripeCustomerId: obj.customer || null,
           stripeSubscriptionId: obj.subscription || null,
