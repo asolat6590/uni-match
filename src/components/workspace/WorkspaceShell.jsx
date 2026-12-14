@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Award, BarChart3, Calculator, CalendarClock, Compass, FolderKanban, LayoutDashboard, Loader2, Lock, PenTool, Sparkles } from "lucide-react";
+import { Award, BarChart3, Bot, Calculator, CalendarClock, Compass, FolderKanban, LayoutDashboard, Loader2, Lock, PenTool, Sparkles } from "lucide-react";
 import { apiFetch } from "./api.js";
+import AgentView from "./AgentView.jsx";
 import DashboardView from "./DashboardView.jsx";
 import MatchingAndCompareView from "./MatchingAndCompareView.jsx";
 import ScholarshipsView from "./ScholarshipsView.jsx";
@@ -18,6 +19,7 @@ export default function WorkspaceShell({ lang, user, activeTab, onTabChange, onR
 
   const tabs = [
     { id: "dashboard", label: isEn ? "Dashboard" : "Дашборд", icon: LayoutDashboard },
+    { id: "advisor", label: isEn ? "AI Advisor" : "AI-советник", icon: Bot },
     { id: "match", label: isEn ? "Match & Compare" : "Подбор и сравнение", icon: Sparkles },
     { id: "scholarships", label: isEn ? "Scholarships" : "Стипендии", icon: Award },
     { id: "applications", label: isEn ? "Applications & Docs" : "Заявки и документы", icon: FolderKanban },
@@ -102,6 +104,7 @@ export default function WorkspaceShell({ lang, user, activeTab, onTabChange, onR
       ) : (
         <>
           {activeTab === "dashboard" && <DashboardView lang={lang} data={dashboard} onNavigate={onTabChange} />}
+          {activeTab === "advisor" && <AgentView lang={lang} onRefresh={refreshDashboard} />}
           {activeTab === "match" && (
             <MatchingAndCompareView lang={lang} user={user} initialCatalog={dashboard?.catalog || []} onRefresh={refreshDashboard} />
           )}

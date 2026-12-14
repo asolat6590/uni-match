@@ -1,5 +1,6 @@
 import { getSessionUser, publicUser, readJsonBody, requirePremium, requireUser, sendJson } from "./auth.js";
 import { insertForUser, listForUser, newId, removeForUser, updateForUser, updateUser } from "./db.js";
+import { runAgent } from "./agent.js";
 import { coachEssay } from "./gemini.js";
 import { matchVerifiedScholarships, matchVerifiedUniversities, scoreUniversity } from "./matcher.js";
 import { VERIFIED_SCHOLARSHIPS, VERIFIED_UNIVERSITIES } from "./verifiedData.js";
@@ -83,6 +84,45 @@ export function computeCostSummary({ tuition = 0, living = 0, other = 0, scholar
   const gross = t + l + o;
   const netFirstYear = Math.max(0, gross - s);
   return { tuition: t, living: l, other: o, scholarship: s, gross, netFirstYear, livingIsEstimate: true };
+}
+
+function buildAgentStore(userId) {
+  return {
+    getPlan() {
+      return {
+        applications: listForUser("applications", userId).map((a) => ({
+          universityName: a.universityName,
+          program: a.program,
+          status: a.status,
+        })),
+        savedUniversities: listForUser("savedUniversities", userId).map((s) => s.universityName),
+        upcomingDeadlines: listForUser("deadlines", userId)
+          .filter((d) => !d.completed)
+          .sort((a, b) => String(a.date).localeCompare(String(b.date)))
+          .slice(0, 10)
+          .map((d) => ({ title: d.title, date: d.date, universityName: d.universityName, status: classifyDeadline(d.date) })),
+      };
+    },
+    addDeadline({ title, date, universityName }) {
+      const item = insertForUser("deadlines", userId, {
+        title,
+        category: "application",
+        date,
+        applicationId: "",
+        universityName,
+        completed: false,
+      });
+      syncDeadlineNotifications(userId);
+      return item;
+    },
+    saveUniversity(uni) {
+      const existing = listForUser("savedUniversities", userId).find((s) => s.universityId === uni.id);
+      if (existing) return { saved: true, alreadySaved: true, universityName: uni.name };
+      insertForUser("savedUniversities", userId, { universityId: uni.id, universityName: uni.name });
+      return { saved: true, universityName: uni.name };
+    },
+    costSummary: computeCostSummary,
+  };
 }
 
 function enrichApplications(userId) {
@@ -638,6 +678,35 @@ export async function handleWorkspace(req, res, env, subPath) {
       sendJson(res, 200, { feedback });
     } catch (error) {
       sendJson(res, error.status || 500, { error: error.code || "coach_failed", message: error.message });
+    }
+    return;
+  }
+
+  // AI Advisor agent (Gemini function calling over verified data and the user's workspace)
+  if (subPath === "/agent" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const agentLang = body.lang === "en" || body.lang === "ru" ? body.lang : lang;
+      const result = await runAgent({
+        message: body.message,
+        history: body.history,
+        profile: user.profile || {},
+        lang: agentLang,
+        env,
+        store: buildAgentStore(user.id),
+      });
+      sendJson(res, 200, result);
+    } catch (error) {
+      if (error.detail) console.error("Agent Gemini error:", error.detail);
+      else if (!error.status) console.error("Agent error:", error);
+      sendJson(res, error.status || 500, {
+        error: error.code || "agent_failed",
+        message: error.status
+          ? error.message
+          : lang === "en"
+            ? "The advisor failed. Please try again."
+            : "Советник не смог ответить. Попробуй ещё раз.",
+      });
     }
     return;
   }
