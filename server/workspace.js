@@ -69,6 +69,12 @@ export function syncDeadlineNotifications(userId, now = new Date()) {
   return listForUser("notifications", userId).sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
 }
 
+function clearDeadlineNotifications(userId, deadlineId) {
+  for (const n of listForUser("notifications", userId)) {
+    if (n.deadlineId === deadlineId) removeForUser("notifications", userId, n.id);
+  }
+}
+
 export function computeCostSummary({ tuition = 0, living = 0, other = 0, scholarship = 0 }) {
   const t = Math.max(0, Number(tuition) || 0);
   const l = Math.max(0, Number(living) || 0);
@@ -486,9 +492,13 @@ export async function handleWorkspace(req, res, env, subPath) {
     const body = await readJsonBody(req);
     const updated = updateForUser("deadlines", user.id, body.id, {
       ...(typeof body.completed === "boolean" ? { completed: body.completed } : {}),
-      ...(body.date ? { date: body.date } : {}),
+      ...(body.date ? { date: String(body.date).slice(0, 10) } : {}),
       ...(body.title ? { title: body.title } : {}),
     });
+    if (updated) {
+      clearDeadlineNotifications(user.id, updated.id);
+      syncDeadlineNotifications(user.id);
+    }
     sendJson(res, updated ? 200 : 404, {
       item: updated ? { ...updated, status: classifyDeadline(updated.date, updated.completed) } : null,
     });
@@ -497,6 +507,7 @@ export async function handleWorkspace(req, res, env, subPath) {
   if (subPath === "/deadlines" && req.method === "DELETE") {
     const id = url.searchParams.get("id") || "";
     const ok = removeForUser("deadlines", user.id, id);
+    if (ok) clearDeadlineNotifications(user.id, id);
     sendJson(res, ok ? 200 : 404, { ok });
     return;
   }

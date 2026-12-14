@@ -18,7 +18,7 @@ export default function AuthModal({ lang, initialMode = "login", onSuccess, onCl
     setError("");
     try {
       const endpoint = mode === "register" ? "/api/auth/register" : "/api/auth/login";
-      const payload = mode === "register" ? { name, email, password } : { email, password };
+      const payload = mode === "register" ? { name, email, password, lang } : { email, password, lang };
       const data = await apiFetch(endpoint, {
         method: "POST",
         body: JSON.stringify(payload),

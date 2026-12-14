@@ -3,6 +3,7 @@ import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { requestLang, sendJson } from "./server/auth.js";
 import { routeApi } from "./server/router.js";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -40,22 +41,39 @@ const types = {
   ".json": "application/json; charset=utf-8",
 };
 
-function safeFile(urlPath) {
-  const decoded = decodeURIComponent(urlPath);
-  const filePath = path.normalize(path.join(dist, decoded));
-  if (!filePath.startsWith(dist)) return null;
+function decodePath(urlPath) {
+  try {
+    return decodeURIComponent(urlPath);
+  } catch {
+    return null;
+  }
+}
+
+function safeFile(decodedPath) {
+  const filePath = path.normalize(path.join(dist, decodedPath));
+  if (filePath !== dist && !filePath.startsWith(dist + path.sep)) return null;
   return filePath;
 }
 
-const port = Number(process.env.PORT) || 4173;
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+async function handleRequest(req, res) {
+  const url = new URL(req.url || "/", "http://localhost");
   if (url.pathname.startsWith("/api/")) {
     const handled = await routeApi(req, res, process.env);
-    if (handled) return;
+    if (!handled && !res.writableEnded) {
+      sendJson(res, 404, { error: "not_found", message: "API route not found" });
+    }
+    return;
   }
 
-  let filePath = safeFile(url.pathname) || path.join(dist, "index.html");
+  const decodedPath = decodePath(url.pathname);
+  if (decodedPath === null) {
+    res.statusCode = 400;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.end("Bad Request");
+    return;
+  }
+
+  let filePath = safeFile(decodedPath) || path.join(dist, "index.html");
   try {
     const info = await stat(filePath);
     if (info.isDirectory()) filePath = path.join(filePath, "index.html");
@@ -70,6 +88,24 @@ const server = http.createServer(async (req, res) => {
       res.end("Not found");
     })
     .pipe(res);
+}
+
+const port = Number(process.env.PORT) || 4173;
+const server = http.createServer(async (req, res) => {
+  try {
+    await handleRequest(req, res);
+  } catch (err) {
+    const status = err.status || 500;
+    if (status >= 500) console.error("Server error:", err);
+    if (!res.headersSent) {
+      const en = requestLang(req) === "en";
+      sendJson(res, status, status < 500
+        ? { error: "invalid", message: en ? "Invalid request data." : "Некорректные данные запроса." }
+        : { error: "server_error", message: en ? "Internal server error." : "Внутренняя ошибка сервера." });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
 });
 
 server.listen(port, () => {
